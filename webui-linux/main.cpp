@@ -61,6 +61,8 @@ static std::string g_assets_dir;
 static Backend g_backend;
 static bool g_verbose = false;
 static std::vector<char> g_blob;  // decoded embedded UI blob (outlives all Asset pointers)
+static bool g_vllm = false;         // --vllm: shim llama.cpp-native endpoints for a vLLM backend
+static long long g_vllm_ctx = 8192; // n_ctx reported in the synthesized /props stub
 
 static std::string lower(std::string s) {
     for (char & c : s) c = (char) std::tolower((unsigned char) c);
@@ -590,12 +592,72 @@ static void proxy_request(int c, const HttpRequest & rq) {
     close(bs);
 }
 
+// Extract and percent-decode a query-string value (e.g. the ?model= the webui sends).
+static std::string query_param(const std::string & target, const std::string & key) {
+    size_t q = target.find('?');
+    if (q == std::string::npos) return "";
+    std::string qs = target.substr(q + 1);
+    size_t p = 0;
+    while (p < qs.size()) {
+        size_t amp = qs.find('&', p);
+        std::string pair = (amp == std::string::npos) ? qs.substr(p) : qs.substr(p, amp - p);
+        size_t eq = pair.find('=');
+        std::string k = (eq == std::string::npos) ? pair : pair.substr(0, eq);
+        if (k == key) return url_decode_path((eq == std::string::npos) ? "" : pair.substr(eq + 1));
+        if (amp == std::string::npos) break;
+        p = amp + 1;
+    }
+    return "";
+}
+
+// In --vllm mode, answer the llama.cpp-native endpoints vLLM does not implement, so the
+// webui initializes (clears "Server unavailable") instead of 404-spamming the backend.
+// Chat (/v1/chat/completions) and the model list (/v1/models) are NOT stubbed and pass
+// through to vLLM unchanged. Returns true if the request was handled here.
+static bool vllm_compat(int c, const HttpRequest & rq) {
+    if (!g_vllm) return false;
+    std::string path = rq.target;
+    size_t q = path.find('?');
+    if (q != std::string::npos) path = path.substr(0, q);
+    if (path.size() > 1 && path.back() == '/') path.pop_back();
+    const std::string & m = rq.method;
+
+    if (path == "/props" && m == "GET") {
+        std::string model = query_param(rq.target, "model");
+        if (model.empty()) model = "vllm";
+        std::string esc; // JSON-escape the model name
+        for (char ch : model) { if (ch == '"' || ch == '\\') esc.push_back('\\'); esc.push_back(ch); }
+        std::string body =
+            "{\"build_info\":\"llama-webui-proxy (vllm compat)\","
+            "\"model_path\":\"" + esc + "\","
+            "\"model_description\":\"\","
+            "\"default_generation_settings\":{\"n_ctx\":" + std::to_string(g_vllm_ctx) + ",\"params\":{}},"
+            "\"modalities\":{\"vision\":{\"can_support\":false},\"audio\":{\"can_support\":false}},"
+            "\"embeddings\":false,\"webui_settings\":{},\"ui_settings\":{}}";
+        send_simple(c, 200, "OK", "application/json", body);
+        return true;
+    }
+    if (path == "/slots") { send_simple(c, 200, "OK", "application/json", "[]"); return true; }
+    if (path == "/models/load" || path == "/models/unload") { send_simple(c, 200, "OK", "application/json", "{}"); return true; }
+    if (path == "/config.json" || path == "/build.json") { send_simple(c, 200, "OK", "application/json", "{}"); return true; }
+    // SSE endpoints: a 204 is a fatal, non-reconnectable response for EventSource, so the
+    // webui won't spin in a reconnect loop against a backend that has no such stream.
+    if (path == "/models/sse" || path == "/sse" || path == "/tools/tasks/events") {
+        std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        send_all(c, h.data(), h.size());
+        return true;
+    }
+    return false; // not stubbed -> proxy through to vLLM
+}
+
 static void handle_client(int c) {
     HttpRequest rq;
     if (read_request(c, rq)) {
         if (g_verbose) logf("%s %s\n", rq.method.c_str(), rq.target.c_str());
         if (!serve_static(c, rq)) {
-            proxy_request(c, rq);
+            if (!vllm_compat(c, rq)) {
+                proxy_request(c, rq);
+            }
         }
     }
     shutdown(c, SHUT_WR);
@@ -644,6 +706,10 @@ static void usage() {
     printf("  --open                   open the UI in the default browser after listening (xdg-open)\n");
     printf("  --assets DIR             serve UI files from DIR instead of the embedded build\n");
     printf("  --verbose                log requests\n");
+    printf("  --vllm                   vLLM/OpenAI compat: stub the llama.cpp-native endpoints\n");
+    printf("                           (/props, /models/sse, /slots, ...) the webui probes so it\n");
+    printf("                           works against vLLM; /v1/* (chat, models) passes through\n");
+    printf("  --vllm-ctx N             n_ctx reported in the /props stub (default 8192)\n");
     printf("  --version                print embedded UI version and exit\n");
 }
 
@@ -669,6 +735,8 @@ int main(int argc, char ** argv) {
         else if (a == "--open") open_browser = true;
         else if (a == "--assets") g_assets_dir = need("--assets");
         else if (a == "--verbose" || a == "-v") g_verbose = true;
+        else if (a == "--vllm") g_vllm = true;
+        else if (a == "--vllm-ctx") g_vllm_ctx = atoll(need("--vllm-ctx").c_str());
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
             printf("llama-webui-standalone (embedded UI %s)\n", kUiVersion);
@@ -711,6 +779,7 @@ int main(int argc, char ** argv) {
 
     printf("llama-webui-standalone: serving embedded UI (%s) at http://%s:%d -> backend %s://%s:%d\n",
            kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
+    if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
