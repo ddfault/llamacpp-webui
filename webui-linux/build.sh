@@ -33,7 +33,7 @@ fetch() {
 
 # 1. Fetch the UI dist if not already present.
 if [ ! -f "$UI_DIR/index.html" ]; then
-  echo "==> downloading llama-ui ${UI_VERSION} ..."
+  echo "==> downloading llama-ui ${UI_TAG} ..."
   tmp="$(mktemp)"
   fetch "$tmp" "$DIST_URL"
   mkdir -p "$UI_DIR"

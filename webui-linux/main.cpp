@@ -671,7 +671,7 @@ int main(int argc, char ** argv) {
         else if (a == "--verbose" || a == "-v") g_verbose = true;
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
-            printf("llama-webui-standalone (embedded UI b13465)\n");
+            printf("llama-webui-standalone (embedded UI %s)\n", kUiVersion);
             return 0;
         } else if (!a.empty() && a[0] != '-') {
             backend = a; // positional backend
@@ -709,8 +709,8 @@ int main(int argc, char ** argv) {
     }
     if (listen(ls, 64) < 0) { fprintf(stderr, "listen failed: %s\n", strerror(errno)); return 1; }
 
-    printf("llama-webui-standalone: serving embedded UI (b13465) at http://%s:%d -> backend %s://%s:%d\n",
-           bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
+    printf("llama-webui-standalone: serving embedded UI (%s) at http://%s:%d -> backend %s://%s:%d\n",
+           kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
