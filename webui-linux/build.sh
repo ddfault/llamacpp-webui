@@ -7,17 +7,20 @@
 #     sudo apt-get install -y build-essential python3 curl tar
 #     ./build.sh
 #
-# The UI dist is downloaded from the ggml-org/llama-ui Hugging Face bucket at
-# build time and baked into the binary (base64 blob). To build offline or pin a
-# different UI, set UI_DIR to a directory that already contains index.html:
+# The UI dist is downloaded from the official ggml llama.cpp GitHub release for the
+# chosen tag (llama-<tag>-ui.tar.gz) and baked into the binary (base64 blob). That
+# tarball nests everything under a llama-<tag>/ folder; build.sh flattens it. To pin
+# a different release use UI_TAG, or to build offline set UI_DIR to a directory that
+# already contains index.html at its root:
 #
+#     UI_TAG=b13714 ./build.sh
 #     UI_DIR=/path/to/ui-dist ./build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 
-UI_VERSION="${HF_UI_VERSION:-b13465}"
-UI_DIR="${UI_DIR:-ui-dist-${UI_VERSION}}"
-DIST_URL="https://huggingface.co/buckets/ggml-org/llama-ui/resolve/${UI_VERSION}/dist.tar.gz"
+UI_TAG="${UI_TAG:-b13714}"
+UI_DIR="${UI_DIR:-ui-dist-${UI_TAG}}"
+DIST_URL="https://github.com/ggml-org/llama.cpp/releases/download/${UI_TAG}/llama-${UI_TAG}-ui.tar.gz"
 
 command -v g++     >/dev/null 2>&1 || { echo "error: g++ not found.     sudo apt-get install -y build-essential"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found. sudo apt-get install -y python3"; exit 1; }
@@ -50,7 +53,7 @@ fi
 
 # 2. Generate the embedded-asset source (base64 blob + manifest).
 echo "==> generating assets_embed.{h,cpp} from $UI_DIR ..."
-python3 gen_assets.py --dist "$UI_DIR" --out .
+python3 gen_assets.py --dist "$UI_DIR" --out . --version "$UI_TAG"
 
 # 3. Compile. Pure glibc + pthreads; no external libraries.
 echo "==> compiling ..."
