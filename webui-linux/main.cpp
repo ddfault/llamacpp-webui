@@ -62,7 +62,10 @@ static Backend g_backend;
 static bool g_verbose = false;
 static std::vector<char> g_blob;  // decoded embedded UI blob (outlives all Asset pointers)
 static bool g_vllm = false;         // --vllm: shim llama.cpp-native endpoints for a vLLM backend
-static long long g_vllm_ctx = 8192; // n_ctx reported in the synthesized /props stub
+static long long g_vllm_ctx = -1;   // --vllm-ctx override; -1 = auto-detect from the backend's /v1/models
+static std::string g_vllm_models_body;    // cached /v1/models response body
+static bool g_vllm_models_cached = false;
+static bool g_basalt = false;       // --basalt: basalt serves the real llama.cpp API; pass it through, stub only its gaps
 
 static std::string lower(std::string s) {
     for (char & c : s) c = (char) std::tolower((unsigned char) c);
@@ -610,6 +613,95 @@ static std::string query_param(const std::string & target, const std::string & k
     return "";
 }
 
+// De-chunk a buffered chunked HTTP body (the /v1/models fetch may come back chunked).
+static std::string decode_chunked_string(const std::string & in) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t eol = in.find("\r\n", pos);
+        if (eol == std::string::npos) break;
+        std::string sz = in.substr(pos, eol - pos);
+        size_t semi = sz.find(';');
+        if (semi != std::string::npos) sz = sz.substr(0, semi);
+        size_t chunk = 0;
+        try { chunk = (size_t) std::stoull(trim(sz), nullptr, 16); } catch (...) { break; }
+        pos = eol + 2;
+        if (chunk == 0) break;
+        if (pos + chunk > in.size()) break;
+        out.append(in, pos, chunk);
+        pos += chunk + 2;
+    }
+    return out;
+}
+
+// Parse a non-negative integer at/after `from` (skipping spaces/tabs); -1 if none.
+static long long parse_int_after(const std::string & s, size_t from) {
+    size_t i = from;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+    long long v = 0; bool got = false;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; got = true; }
+    return got ? v : -1;
+}
+
+// Fetch the backend's /v1/models once and cache the body, so the context length
+// (max_model_len) can be auto-detected instead of guessed. False if unreachable.
+static bool fetch_vllm_models(std::string & out) {
+    if (g_vllm_models_cached) { out = g_vllm_models_body; return !out.empty(); }
+    int bs = backend_connect(g_backend.host, g_backend.port);
+    if (bs < 0) return false;
+    struct timeval rtv; rtv.tv_sec = 10; rtv.tv_usec = 0;
+    setsockopt(bs, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    std::string req = "GET /v1/models HTTP/1.1\r\nHost: " + g_backend.host + ":" +
+                      std::to_string(g_backend.port) + "\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+    if (!send_all(bs, req.data(), req.size())) { close(bs); return false; }
+    std::string resp; char tmp[16384];
+    for (;;) {
+        ssize_t n = recv(bs, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        resp.append(tmp, (size_t) n);
+        if (resp.size() > (size_t) 4 * 1024 * 1024) break;
+    }
+    close(bs);
+    size_t hdr_end = resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return false;
+    std::string head = resp.substr(0, hdr_end);
+    std::string body = resp.substr(hdr_end + 4);
+    if (lower(head).find("transfer-encoding: chunked") != std::string::npos) body = decode_chunked_string(body);
+    if (body.empty()) return false;
+    g_vllm_models_body = body;
+    g_vllm_models_cached = true;
+    out = body;
+    return true;
+}
+
+// max_model_len for `model_id` (matched by its "id"), else the first model's; -1 if absent.
+static long long extract_max_model_len(const std::string & body, const std::string & model_id) {
+    auto find_len = [&](size_t start) -> long long {
+        size_t mk = body.find("\"max_model_len\"", start);
+        if (mk == std::string::npos) return -1;
+        size_t colon = body.find(':', mk);
+        if (colon == std::string::npos) return -1;
+        return parse_int_after(body, colon + 1);
+    };
+    if (!model_id.empty()) {
+        std::string esc;
+        for (char ch : model_id) { if (ch == '"' || ch == '\\') esc.push_back('\\'); esc.push_back(ch); }
+        size_t p = body.find("\"id\":\"" + esc + "\"");
+        if (p != std::string::npos) { long long v = find_len(p); if (v > 0) return v; }
+    }
+    return find_len(0);
+}
+
+// The first model id in a /v1/models body (data[0].id), or "" if absent.
+static std::string extract_first_model_id(const std::string & body) {
+    size_t p = body.find("\"id\":\"");
+    if (p == std::string::npos) return "";
+    p += 6; // skip past  "id":"
+    size_t e = body.find('"', p);
+    if (e == std::string::npos) return "";
+    return body.substr(p, e - p);
+}
+
 // In --vllm mode, answer the llama.cpp-native endpoints vLLM does not implement, so the
 // webui initializes (clears "Server unavailable") instead of 404-spamming the backend.
 // Chat (/v1/chat/completions) and the model list (/v1/models) are NOT stubbed and pass
@@ -624,6 +716,14 @@ static bool vllm_compat(int c, const HttpRequest & rq) {
 
     if (path == "/props" && m == "GET") {
         std::string model = query_param(rq.target, "model");
+        // Context size: --vllm-ctx override, else auto-detect max_model_len from the
+        // backend's /v1/models, else a sane fallback. Fetch only when we need it.
+        std::string models_body;
+        if (g_vllm_ctx < 0 || model.empty()) fetch_vllm_models(models_body);
+        long long nctx = g_vllm_ctx;
+        if (nctx < 0 && !models_body.empty()) nctx = extract_max_model_len(models_body, model);
+        if (nctx <= 0) nctx = 8192;
+        if (model.empty() && !models_body.empty()) model = extract_first_model_id(models_body);
         if (model.empty()) model = "vllm";
         std::string esc; // JSON-escape the model name
         for (char ch : model) { if (ch == '"' || ch == '\\') esc.push_back('\\'); esc.push_back(ch); }
@@ -631,7 +731,7 @@ static bool vllm_compat(int c, const HttpRequest & rq) {
             "{\"build_info\":\"llama-webui-proxy (vllm compat)\","
             "\"model_path\":\"" + esc + "\","
             "\"model_description\":\"\","
-            "\"default_generation_settings\":{\"n_ctx\":" + std::to_string(g_vllm_ctx) + ",\"params\":{}},"
+            "\"default_generation_settings\":{\"n_ctx\":" + std::to_string(nctx) + ",\"params\":{}},"
             "\"modalities\":{\"vision\":{\"can_support\":false},\"audio\":{\"can_support\":false}},"
             "\"embeddings\":false,\"webui_settings\":{},\"ui_settings\":{}}";
         send_simple(c, 200, "OK", "application/json", body);
@@ -650,12 +750,39 @@ static bool vllm_compat(int c, const HttpRequest & rq) {
     return false; // not stubbed -> proxy through to vLLM
 }
 
+// In --basalt mode basalt already implements the llama.cpp server API (/props, /slots,
+// /tokenize, /detokenize, /health, /status, /v1/models, /v1/chat/completions,
+// /apply-template, ...), so those pass through untouched and the webui gets basalt's real
+// properties (n_ctx, modalities, reasoning effort, params). We intercept only the few
+// webui endpoints basalt does not expose, so the UI neither 404-spams nor sits in an SSE
+// reconnect loop. Returns true if the request was handled here.
+static bool basalt_compat(int c, const HttpRequest & rq) {
+    if (!g_basalt) return false;
+    std::string path = rq.target;
+    size_t q = path.find('?');
+    if (q != std::string::npos) path = path.substr(0, q);
+    if (path.size() > 1 && path.back() == '/') path.pop_back();
+    // SSE endpoints with no basalt equivalent: 204 is fatal for EventSource (no reconnect loop).
+    if (path == "/models/sse" || path == "/sse" || path == "/tools/tasks/events") {
+        std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        send_all(c, h.data(), h.size());
+        return true;
+    }
+    // Model load/unload: basalt autoloads and uses /v1/load and /v1/unload; no-op the
+    // webui's llama.cpp-style paths so it does not error on an already-loaded model.
+    if (path == "/models/load" || path == "/models/unload") {
+        send_simple(c, 200, "OK", "application/json", "{}");
+        return true;
+    }
+    return false; // everything else (incl. /props, /slots, /tokenize, /v1/*) -> passthrough
+}
+
 static void handle_client(int c) {
     HttpRequest rq;
     if (read_request(c, rq)) {
         if (g_verbose) logf("%s %s\n", rq.method.c_str(), rq.target.c_str());
         if (!serve_static(c, rq)) {
-            if (!vllm_compat(c, rq)) {
+            if (!vllm_compat(c, rq) && !basalt_compat(c, rq)) {
                 proxy_request(c, rq);
             }
         }
@@ -709,7 +836,12 @@ static void usage() {
     printf("  --vllm                   vLLM/OpenAI compat: stub the llama.cpp-native endpoints\n");
     printf("                           (/props, /models/sse, /slots, ...) the webui probes so it\n");
     printf("                           works against vLLM; /v1/* (chat, models) passes through\n");
-    printf("  --vllm-ctx N             n_ctx reported in the /props stub (default 8192)\n");
+    printf("  --vllm-ctx N             override n_ctx in the /props stub (default: auto-detected\n");
+    printf("                           from the backend's /v1/models max_model_len)\n");
+    printf("  --basalt                 basalt backend: pass its real llama.cpp API through\n");
+    printf("                           (/props, /slots, /v1/models, /v1/chat/completions, ...)\n");
+    printf("                           and stub only the endpoints basalt lacks. Mutually\n");
+    printf("                           exclusive with --vllm.\n");
     printf("  --version                print embedded UI version and exit\n");
 }
 
@@ -737,6 +869,7 @@ int main(int argc, char ** argv) {
         else if (a == "--verbose" || a == "-v") g_verbose = true;
         else if (a == "--vllm") g_vllm = true;
         else if (a == "--vllm-ctx") g_vllm_ctx = atoll(need("--vllm-ctx").c_str());
+        else if (a == "--basalt") g_basalt = true;
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
             printf("llama-webui-standalone (embedded UI %s)\n", kUiVersion);
@@ -749,6 +882,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
+    if (g_vllm && g_basalt) { fprintf(stderr, "error: --vllm and --basalt are mutually exclusive\n"); return 2; }
     if (port <= 0 || port > 65535) { fprintf(stderr, "invalid port\n"); return 2; }
     if (!parse_backend(backend)) { fprintf(stderr, "invalid backend '%s'\n", backend.c_str()); return 2; }
     if (!load_assets()) {
@@ -780,6 +914,7 @@ int main(int argc, char ** argv) {
     printf("llama-webui-standalone: serving embedded UI (%s) at http://%s:%d -> backend %s://%s:%d\n",
            kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
     if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
+    if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
