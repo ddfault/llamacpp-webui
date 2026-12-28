@@ -21,6 +21,7 @@
 #include <cstring>
 #include <functional>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -66,6 +67,9 @@ static long long g_vllm_ctx = -1;   // --vllm-ctx override; -1 = auto-detect fro
 static std::string g_vllm_models_body;    // cached /v1/models response body
 static bool g_vllm_models_cached = false;
 static bool g_basalt = false;       // --basalt: basalt serves the real llama.cpp API; pass it through, stub only its gaps
+static bool g_auto_mode = true;     // no explicit --vllm/--basalt: detect the backend from /v1/models on first use
+static bool g_mode_detected = false;
+static std::mutex g_mode_mutex;
 
 static std::string lower(std::string s) {
     for (char & c : s) c = (char) std::tolower((unsigned char) c);
@@ -692,14 +696,51 @@ static long long extract_max_model_len(const std::string & body, const std::stri
     return find_len(0);
 }
 
-// The first model id in a /v1/models body (data[0].id), or "" if absent.
-static std::string extract_first_model_id(const std::string & body) {
-    size_t p = body.find("\"id\":\"");
+// Find  "key" : "value"  (tolerant of whitespace around the colon) and return value.
+static std::string json_string_field(const std::string & body, const std::string & key) {
+    std::string needle = "\"" + key + "\"";
+    size_t p = body.find(needle);
     if (p == std::string::npos) return "";
-    p += 6; // skip past  "id":"
+    p += needle.size();
+    while (p < body.size() && (body[p]==' '||body[p]=='\t'||body[p]=='\r'||body[p]=='\n')) p++;
+    if (p >= body.size() || body[p] != ':') return "";
+    p++;
+    while (p < body.size() && (body[p]==' '||body[p]=='\t'||body[p]=='\r'||body[p]=='\n')) p++;
+    if (p >= body.size() || body[p] != '"') return "";
+    p++;
     size_t e = body.find('"', p);
     if (e == std::string::npos) return "";
     return body.substr(p, e - p);
+}
+
+// The first model id in a /v1/models body (data[0].id), or "" if absent.
+static std::string extract_first_model_id(const std::string & body) {
+    return json_string_field(body, "id");
+}
+
+// The owned_by field of the first model in a /v1/models body ("llamacpp"/"basalt"/"vllm").
+static std::string extract_owned_by(const std::string & body) {
+    return json_string_field(body, "owned_by");
+}
+
+// Pick the backend mode from /v1/models when no --vllm/--basalt flag was given.
+// owned_by is the clean signal; field-presence is the fallback. Runs lazily on the
+// first non-static request, cached; if the backend is unreachable we stay undetected
+// so the next request retries.
+static void ensure_mode_detected() {
+    std::lock_guard<std::mutex> lk(g_mode_mutex);
+    if (!g_auto_mode || g_mode_detected) return;
+    std::string body;
+    if (!fetch_vllm_models(body)) return; // unreachable: retry on a later request
+    std::string owner = lower(extract_owned_by(body));
+    if (owner == "basalt") g_basalt = true;
+    else if (owner == "vllm") g_vllm = true;
+    else if (!g_vllm && !g_basalt) {
+        if (body.find("\"context_length\"") != std::string::npos) g_basalt = true;
+        else if (body.find("\"max_model_len\"") != std::string::npos) g_vllm = true;
+    }
+    g_mode_detected = true;
+    if (g_verbose) logf("autodetected backend: %s\n", g_basalt ? "basalt" : (g_vllm ? "vllm" : "llamacpp/passthrough"));
 }
 
 // In --vllm mode, answer the llama.cpp-native endpoints vLLM does not implement, so the
@@ -782,6 +823,7 @@ static void handle_client(int c) {
     if (read_request(c, rq)) {
         if (g_verbose) logf("%s %s\n", rq.method.c_str(), rq.target.c_str());
         if (!serve_static(c, rq)) {
+            ensure_mode_detected(); // lazy: pick vllm/basalt/passthrough from /v1/models if no flag
             if (!vllm_compat(c, rq) && !basalt_compat(c, rq)) {
                 proxy_request(c, rq);
             }
@@ -826,7 +868,7 @@ static void usage() {
     printf("llama-webui-standalone - serve the llama.cpp Web UI and proxy the API to a llama-server backend\n\n");
     printf("Usage:\n");
     printf("  llama-webui [--backend HOST:PORT] [--port PORT] [--bind ADDR] [--open] [--assets DIR] [--verbose]\n\n");
-    printf("Options:\n");
+    printf("Options (no mode flag = auto-detect the backend from /v1/models owned_by):\n");
     printf("  --backend URL|HOST:PORT  llama-server to proxy API/SSE requests to (default http://127.0.0.1:8080)\n");
     printf("  --port N                 port to listen on (default 7860)\n");
     printf("  --bind ADDR              listen address (default 127.0.0.1; use 0.0.0.0 for LAN)\n");
@@ -883,6 +925,7 @@ int main(int argc, char ** argv) {
         }
     }
     if (g_vllm && g_basalt) { fprintf(stderr, "error: --vllm and --basalt are mutually exclusive\n"); return 2; }
+    g_auto_mode = !(g_vllm || g_basalt); // no explicit mode -> autodetect from /v1/models owned_by
     if (port <= 0 || port > 65535) { fprintf(stderr, "invalid port\n"); return 2; }
     if (!parse_backend(backend)) { fprintf(stderr, "invalid backend '%s'\n", backend.c_str()); return 2; }
     if (!load_assets()) {
@@ -915,6 +958,7 @@ int main(int argc, char ** argv) {
            kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
     if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
     if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");
+    if (g_auto_mode) printf("backend mode: auto-detect (probes /v1/models owned_by on first request -> llamacpp/basalt/vllm).\n");
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
