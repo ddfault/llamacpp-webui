@@ -467,11 +467,11 @@ static ssize_t recv_backend_watch(int bs, int c, char * tmp, size_t tmpsz) {
     for (;;) {
         int r = poll(pf, 2, -1);
         if (r < 0) { if (errno == EINTR) continue; return -2; }
-        if (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) return -1; // browser gone -> abort
+        if (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) { logf("[abort] browser hangup/err (fd %d revents=0x%x) -> abort\n", c, pf[1].revents); return -1; } // browser gone
         if (pf[1].revents & POLLIN) {
             char b;
             ssize_t rr = recv(c, &b, 1, MSG_PEEK);
-            if (rr == 0) return -1; // browser closed -> abort
+            if (rr == 0) { logf("[abort] browser closed (EOF on fd %d) -> abort\n", c); return -1; } // browser closed
             if (rr < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
                 return -2;
@@ -634,6 +634,7 @@ static void proxy_request(int c, const HttpRequest & rq) {
         }
         // Terminate the browser-facing chunked stream (skip if the browser already left).
         if (!browser_gone) send_all(c, "0\r\n\r\n", 5);
+        else logf("[abort] browser gone mid-stream -> closing backend fd %d so it cancels\n", bs);
     }
     close(bs);
 }
