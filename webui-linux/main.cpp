@@ -31,6 +31,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -454,6 +455,39 @@ static bool read_response_head(int fd, std::string & buf, char * tmp, size_t tmp
     }
 }
 
+// Wait for the backend to send more data, but abandon the wait the instant the browser
+// disconnects (the user pressed Stop). Without this, a proxy blocked in recv() on the
+// backend never notices the browser is gone, keeps the backend connection open, and the
+// backend (e.g. basalt, which cancels on client-disconnect) keeps generating.
+// Returns: >0 backend bytes read, 0 backend closed, -1 browser disconnected (abort), -2 error.
+static ssize_t recv_backend_watch(int bs, int c, char * tmp, size_t tmpsz) {
+    struct pollfd pf[2];
+    pf[0].fd = bs; pf[0].events = POLLIN; pf[0].revents = 0;
+    pf[1].fd = c;  pf[1].events = POLLIN; pf[1].revents = 0;
+    for (;;) {
+        int r = poll(pf, 2, -1);
+        if (r < 0) { if (errno == EINTR) continue; return -2; }
+        if (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) return -1; // browser gone -> abort
+        if (pf[1].revents & POLLIN) {
+            char b;
+            ssize_t rr = recv(c, &b, 1, MSG_PEEK);
+            if (rr == 0) return -1; // browser closed -> abort
+            if (rr < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                return -2;
+            }
+            // rr > 0 should not occur mid-response; fall through to the backend check
+        }
+        if (pf[0].revents & POLLIN) {
+            ssize_t n = recv(bs, tmp, tmpsz, 0);
+            if (n < 0) { if (errno == EINTR) continue; return -2; }
+            return n; // >0 data, 0 backend closed
+        }
+        if (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)) return 0; // backend closed
+        // no actionable event (spurious wakeup): poll again
+    }
+}
+
 static void proxy_request(int c, const HttpRequest & rq) {
     if (g_backend.secure) {
         send_simple(c, 501, "Not Implemented", "application/json",
@@ -543,15 +577,17 @@ static void proxy_request(int c, const HttpRequest & rq) {
 
     if (!head_only) {
         ChunkSink sink{c};
+        bool browser_gone = false; // set when the user hits Stop; we then close the backend to abort it
         if (backend_chunked) {
             // body_already holds the start of the CHUNKED-ENCODED stream; feed it to the decoder.
             std::string cbuf = std::move(body_already);
             size_t pos = 0;
             bool done = false;
-            while (!done && sink.ok) {
+            while (!done && sink.ok && !browser_gone) {
                 size_t eol;
                 while ((eol = cbuf.find("\r\n", pos)) == std::string::npos) {
-                    ssize_t n = recv(bs, tmp, sizeof(tmp), 0);
+                    ssize_t n = recv_backend_watch(bs, c, tmp, sizeof(tmp));
+                    if (n == -1) { browser_gone = true; done = true; break; }
                     if (n <= 0) { done = true; break; }
                     cbuf.append(tmp, (size_t) n);
                 }
@@ -564,7 +600,8 @@ static void proxy_request(int c, const HttpRequest & rq) {
                 pos = eol + 2;
                 if (chunk == 0) break;
                 while (cbuf.size() < pos + chunk + 2) {
-                    ssize_t n = recv(bs, tmp, sizeof(tmp), 0);
+                    ssize_t n = recv_backend_watch(bs, c, tmp, sizeof(tmp));
+                    if (n == -1) { browser_gone = true; done = true; break; }
                     if (n <= 0) { done = true; break; }
                     cbuf.append(tmp, (size_t) n);
                 }
@@ -577,8 +614,9 @@ static void proxy_request(int c, const HttpRequest & rq) {
         } else if (backend_cl >= 0) {
             if (!body_already.empty()) sink(body_already.data(), body_already.size());
             long long remaining = backend_cl - (long long) body_already.size();
-            while (remaining > 0 && sink.ok) {
-                ssize_t n = recv(bs, tmp, sizeof(tmp), 0);
+            while (remaining > 0 && sink.ok && !browser_gone) {
+                ssize_t n = recv_backend_watch(bs, c, tmp, sizeof(tmp));
+                if (n == -1) { browser_gone = true; break; }
                 if (n <= 0) break;
                 long long take = (long long) std::min<size_t>((size_t) n, (size_t) remaining);
                 sink(tmp, (size_t) take);
@@ -588,13 +626,14 @@ static void proxy_request(int c, const HttpRequest & rq) {
             // No length, no chunking: read until the backend closes (we asked for Connection: close).
             if (!body_already.empty()) sink(body_already.data(), body_already.size());
             for (;;) {
-                ssize_t n = recv(bs, tmp, sizeof(tmp), 0);
+                ssize_t n = recv_backend_watch(bs, c, tmp, sizeof(tmp));
+                if (n == -1) { browser_gone = true; break; }
                 if (n <= 0) break;
                 sink(tmp, (size_t) n);
             }
         }
-        // Terminate the browser-facing chunked stream.
-        send_all(c, "0\r\n\r\n", 5);
+        // Terminate the browser-facing chunked stream (skip if the browser already left).
+        if (!browser_gone) send_all(c, "0\r\n\r\n", 5);
     }
     close(bs);
 }
