@@ -940,8 +940,16 @@ static bool parse_backend(const std::string & url) {
     return true;
 }
 
+// ---- Version identity ------------------------------------------------------
+// PROXY_VERSION is a manual feature-set label: bump it whenever proxy behavior
+// changes (compat modes, autodetect, id rewrites, fixes) so a running binary can
+// be told apart from an older one. The embedded UI version (kUiVersion) is emitted
+// by gen_assets.py at build time.
+static const char PROXY_VERSION[] = "1.2";
+
 static void usage() {
-    printf("llama-webui-standalone - serve the llama.cpp Web UI and proxy the API to a llama-server backend\n\n");
+    printf("llama-webui-standalone v%s | embedded UI %s\n", PROXY_VERSION, kUiVersion);
+    printf("serve the llama.cpp Web UI and proxy the API to a llama-server backend\n\n");
     printf("Usage:\n");
     printf("  llama-webui [--backend HOST:PORT] [--port PORT] [--bind ADDR] [--open] [--assets DIR] [--verbose]\n\n");
     printf("Options (no mode flag = auto-detect the backend from /v1/models owned_by):\n");
@@ -960,7 +968,7 @@ static void usage() {
     printf("                           (/props, /slots, /v1/models, /v1/chat/completions, ...)\n");
     printf("                           and stub only the endpoints basalt lacks. Mutually\n");
     printf("                           exclusive with --vllm.\n");
-    printf("  --version                print embedded UI version and exit\n");
+    printf("  --version                print version + build stamp and exit\n");
 }
 
 int main(int argc, char ** argv) {
@@ -990,7 +998,7 @@ int main(int argc, char ** argv) {
         else if (a == "--basalt") g_basalt = true;
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
-            printf("llama-webui-standalone (embedded UI %s)\n", kUiVersion);
+            printf("llama-webui-standalone v%s | embedded UI %s\n", PROXY_VERSION, kUiVersion);
             return 0;
         } else if (!a.empty() && a[0] != '-') {
             backend = a; // positional backend
@@ -1030,8 +1038,8 @@ int main(int argc, char ** argv) {
     }
     if (listen(ls, 64) < 0) { fprintf(stderr, "listen failed: %s\n", strerror(errno)); return 1; }
 
-    printf("llama-webui-standalone: serving embedded UI (%s) at http://%s:%d -> backend %s://%s:%d\n",
-           kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
+    printf("llama-webui-standalone v%s: serving embedded UI %s at http://%s:%d -> backend %s://%s:%d\n",
+           PROXY_VERSION, kUiVersion, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
     if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
     if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");
     if (g_auto_mode) printf("backend mode: auto-detect (probes /v1/models owned_by on first request -> llamacpp/basalt/vllm).\n");
