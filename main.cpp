@@ -64,6 +64,9 @@ static bool g_basalt = false;       // --basalt: basalt serves the real llama.cp
 static bool g_auto_mode = true;     // no explicit --vllm/--basalt: detect the backend from /v1/models on first use
 static bool g_mode_detected = false;
 static std::mutex g_mode_mutex;
+static bool g_fixture_mode = false; // --models-json/--props-json: serve canned JSON, no backend (test lab)
+static std::string g_models_json;   // --models-json: file path or inline JSON for /v1/models
+static std::string g_props_json;    // --props-json: file path or inline JSON for /props
 
 static std::string lower(std::string s) {
     for (char & c : s) c = (char) std::tolower((unsigned char) c);
@@ -798,32 +801,6 @@ static bool vllm_compat(SOCKET c, const HttpRequest & rq) {
     return false; // not stubbed -> proxy through to vLLM
 }
 
-// basalt ids look like "DeepSeek-V4.1-Flash-1214 UD-Q8_K_XL" (a space, not a colon, before
-// the quant). The webui's model-id parser only cleans the HuggingFace/llama.cpp grammar, so
-// basalt's raw id renders truncated. Convert the space before the quant into a colon in every
-// "id" value so the webui hides the quant and shows the name (+ size badge), like llama.cpp.
-static std::string basalt_rewrite_model_ids(const std::string & body) {
-    std::string out = body;
-    const std::string key = "\"id\"";
-    size_t pos = 0;
-    while ((pos = out.find(key, pos)) != std::string::npos) {
-        size_t colon = out.find(':', pos + key.size());
-        if (colon == std::string::npos) break;
-        size_t q1 = out.find('"', colon);
-        if (q1 == std::string::npos) break;
-        size_t q2 = out.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        std::string val = out.substr(q1 + 1, q2 - q1 - 1);
-        size_t sp = val.rfind(' ');              // the quant is the last space-separated token
-        if (sp != std::string::npos && sp > 0 && sp + 1 < val.size()) {
-            std::string newval = val.substr(0, sp) + ":" + val.substr(sp + 1);
-            out.replace(q1 + 1, val.size(), newval); // space -> colon: length unchanged
-        }
-        pos = q2 + 1;
-    }
-    return out;
-}
-
 // In --basalt mode basalt already implements the llama.cpp server API (/props, /slots,
 // /tokenize, /detokenize, /health, /status, /v1/models, /v1/chat/completions,
 // /apply-template, ...), so those pass through untouched and the webui gets basalt's real
@@ -836,17 +813,6 @@ static bool basalt_compat(SOCKET c, const HttpRequest & rq) {
     size_t q = path.find('?');
     if (q != std::string::npos) path = path.substr(0, q);
     if (path.size() > 1 && path.back() == '/') path.pop_back();
-    // basalt names models "<name> <quant>" (space before the quant). The webui's id parser
-    // only cleans the HF/llama.cpp grammar (quant after ':'), so rewrite each id's separating
-    // space into a colon -> the webui hides the quant and renders name + size badge like llama.cpp.
-    if (path == "/v1/models" && rq.method == "GET") {
-        std::string body;
-        if (fetch_vllm_models(body)) {
-            send_simple(c, 200, "OK", "application/json", basalt_rewrite_model_ids(body));
-            return true;
-        }
-        return false; // couldn't fetch -> let proxy_request handle it
-    }
     // SSE endpoints with no basalt equivalent: 204 is fatal for EventSource (no reconnect loop).
     if (path == "/models/sse" || path == "/sse" || path == "/tools/tasks/events") {
         std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
@@ -862,14 +828,79 @@ static bool basalt_compat(SOCKET c, const HttpRequest & rq) {
     return false; // everything else (incl. /props, /slots, /tokenize, /v1/*) -> passthrough
 }
 
+// ---- Fixture / test mode ---------------------------------------------------
+// Serve /v1/models and /props from user-supplied JSON (file path or inline),
+// re-reading on every request so you can edit the file and refresh the browser
+// to see how the chat header renders a model name - no backend required.
+static bool read_whole_file(const std::string & path, std::string & out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.clear();
+    char buf[1 << 16];
+    while (true) {
+        f.read(buf, sizeof(buf));
+        std::streamsize got = f.gcount();
+        if (got > 0) out.append(buf, static_cast<size_t>(got));
+        if (got < static_cast<std::streamsize>(sizeof(buf))) break; // last chunk (eof/error)
+    }
+    return true;
+}
+static bool resolve_json_source(const std::string & spec, std::string & out) {
+    if (spec.empty()) return false;
+    if (spec[0] == '{' || spec[0] == '[') { out = spec; return true; } // inline JSON
+    return read_whole_file(spec, out);                                  // file path
+}
+static bool fixture_compat(SOCKET c, const HttpRequest & rq) {
+    if (!g_fixture_mode) return false;
+    std::string path = rq.target;
+    size_t q = path.find('?');
+    if (q != std::string::npos) path = path.substr(0, q);
+    if (path.size() > 1 && path.back() == '/') path.pop_back();
+    const std::string & m = rq.method;
+    if (path == "/v1/models" && m == "GET") {
+        std::string body;
+        if (resolve_json_source(g_models_json, body)) send_simple(c, 200, "OK", "application/json", body);
+        else send_simple(c, 200, "OK", "application/json", "{\"object\":\"list\",\"data\":[]}");
+        return true;
+    }
+    if (path == "/props" && m == "GET") {
+        std::string body;
+        if (resolve_json_source(g_props_json, body)) send_simple(c, 200, "OK", "application/json", body);
+        else send_simple(c, 200, "OK", "application/json", "{}");
+        return true;
+    }
+    // Stub the endpoints the webui probes at init so it neither shows "Server unavailable"
+    // nor spins in a reconnect loop. No backend is contacted in fixture mode.
+    if (path == "/models/sse" || path == "/sse" || path == "/tools/tasks/events") {
+        std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        send_all(c, h.data(), h.size());
+        return true;
+    }
+    if (path == "/models/load" || path == "/models/unload") { send_simple(c, 200, "OK", "application/json", "{}"); return true; }
+    if (path == "/health" || path == "/status" || path == "/v1/status") { send_simple(c, 200, "OK", "application/json", "{\"status\":\"ok\"}"); return true; }
+    if (path == "/slots") { send_simple(c, 200, "OK", "application/json", "[]"); return true; }
+    if (path == "/tokenize") { send_simple(c, 200, "OK", "application/json", "{\"tokens\":[],\"n_tokens\":0}"); return true; }
+    if (path == "/detokenize") { send_simple(c, 200, "OK", "application/json", "{\"content\":\"\"}"); return true; }
+    if (path == "/apply-template") { send_simple(c, 200, "OK", "application/json", "{\"prompt\":\"\"}"); return true; }
+    if (path == "/v1/chat/completions" || path == "/completion" || path == "/v1/completions") {
+        send_simple(c, 200, "OK", "application/json",
+            "{\"id\":\"fixture\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"fixture\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"(fixture mode: no backend)\"},\"finish_reason\":\"stop\"}],\"usage\":{}}");
+        return true;
+    }
+    send_simple(c, 200, "OK", "application/json", "{}"); // anything else: harmless empty 200
+    return true;
+}
+
 static void handle_client(SOCKET c) {
     HttpRequest rq;
     if (read_request(c, rq)) {
         if (g_verbose) logf("%s %s\n", rq.method.c_str(), rq.target.c_str());
         if (!serve_static(c, rq)) {
-            ensure_mode_detected(); // lazy: pick vllm/basalt/passthrough from /v1/models if no flag
-            if (!vllm_compat(c, rq) && !basalt_compat(c, rq)) {
-                proxy_request(c, rq);
+            if (!fixture_compat(c, rq)) { // fixture mode serves canned JSON + stubs; no backend
+                ensure_mode_detected(); // lazy: pick vllm/basalt/passthrough from /v1/models if no flag
+                if (!vllm_compat(c, rq) && !basalt_compat(c, rq)) {
+                    proxy_request(c, rq);
+                }
             }
         }
     }
@@ -913,7 +944,7 @@ static bool parse_backend(const std::string & url) {
 // changes (compat modes, autodetect, id rewrites, fixes) so a running binary can
 // be told apart from an older one. UI_VERSION is the embedded llama-ui release;
 // keep it in sync with build.cmd's UI_TAG.
-static const char PROXY_VERSION[] = "1.2";
+static const char PROXY_VERSION[] = "1.3";
 static const char UI_VERSION[]    = "b13810";
 
 static void usage() {
@@ -937,7 +968,11 @@ static void usage() {
     printf("                           (/props, /slots, /v1/models, /v1/chat/completions, ...)\n");
     printf("                           and stub only the endpoints basalt lacks. Mutually\n");
     printf("                           exclusive with --vllm.\n");
-    printf("  --version                print version + build stamp and exit\n");
+    printf("  --models-json F|JSON     fixture/test mode: serve this JSON for /v1/models (a file\n");
+    printf("                           path or inline). Re-read each request - edit + refresh to test.\n");
+    printf("  --props-json F|JSON      fixture/test mode: serve this JSON for /props. With either\n");
+    printf("                           flag no backend is needed; other endpoints are stubbed.\n");
+    printf("  --version                print version and exit\n");
 }
 
 int main(int argc, char ** argv) {
@@ -967,6 +1002,8 @@ int main(int argc, char ** argv) {
         else if (a == "--vllm") g_vllm = true;
         else if (a == "--vllm-ctx") g_vllm_ctx = atoll(need("--vllm-ctx").c_str());
         else if (a == "--basalt") g_basalt = true;
+        else if (a == "--models-json") g_models_json = need("--models-json");
+        else if (a == "--props-json") g_props_json = need("--props-json");
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
             printf("llama-webui-standalone v%s | embedded UI %s\n", PROXY_VERSION, UI_VERSION);
@@ -980,6 +1017,7 @@ int main(int argc, char ** argv) {
         }
     }
     if (g_vllm && g_basalt) { fprintf(stderr, "error: --vllm and --basalt are mutually exclusive\n"); return 2; }
+    g_fixture_mode = !(g_models_json.empty() && g_props_json.empty()); // --models-json/--props-json -> fixture mode
     g_auto_mode = !(g_vllm || g_basalt); // no explicit mode -> autodetect from /v1/models owned_by
     if (port <= 0 || port > 65535) { fprintf(stderr, "invalid port\n"); return 2; }
     if (!parse_backend(backend)) { fprintf(stderr, "invalid backend '%s'\n", backend.c_str()); return 2; }
@@ -1009,11 +1047,17 @@ int main(int argc, char ** argv) {
     }
     if (listen(ls, 64) == SOCKET_ERROR) { fprintf(stderr, "listen failed\n"); return 1; }
 
-    printf("llama-webui-standalone v%s: serving embedded UI %s at http://%s:%d -> backend %s://%s:%d\n",
-           PROXY_VERSION, UI_VERSION, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
-    if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
-    if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");
-    if (g_auto_mode) printf("backend mode: auto-detect (probes /v1/models owned_by on first request -> llamacpp/basalt/vllm).\n");
+    if (g_fixture_mode) {
+        printf("llama-webui-standalone v%s: serving embedded UI %s at http://%s:%d (fixture mode - no backend)\n",
+               PROXY_VERSION, UI_VERSION, bindaddr.c_str(), port);
+        printf("fixture/test mode: /v1/models + /props served from supplied JSON; other endpoints stubbed.\n");
+    } else {
+        printf("llama-webui-standalone v%s: serving embedded UI %s at http://%s:%d -> backend %s://%s:%d\n",
+               PROXY_VERSION, UI_VERSION, bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
+        if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
+        if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");
+        if (g_auto_mode) printf("backend mode: auto-detect (probes /v1/models owned_by on first request -> llamacpp/basalt/vllm).\n");
+    }
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
