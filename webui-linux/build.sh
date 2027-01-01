@@ -18,7 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-UI_TAG="${UI_TAG:-b13714}"
+UI_TAG="${UI_TAG:-b13810}"
 UI_DIR="${UI_DIR:-ui-dist-${UI_TAG}}"
 DIST_URL="https://github.com/ggml-org/llama.cpp/releases/download/${UI_TAG}/llama-${UI_TAG}-ui.tar.gz"
 

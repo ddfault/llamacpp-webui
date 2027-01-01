@@ -37,21 +37,22 @@ if not defined VS_PATH (
 call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
 
 rem --- UI assets: use arg, or fetch the pinned ggml llama-ui build -----------
-set "UI_VERSION=b13465"
+set "UI_VERSION=b13810"
 set "UI_DIST=%~1"
 if not defined UI_DIST set "UI_DIST=%~dp0ui-dist-%UI_VERSION%"
 if not exist "%UI_DIST%\index.html" (
   echo [info] UI dist not found at "%UI_DIST%".
-  echo [info] Downloading ggml-org/llama-ui %UI_VERSION% from Hugging Face...
-  set "TARBALL=%TEMP%\llama-ui-%UI_VERSION%.tar.gz"
-  "%SystemRoot%\System32\curl.exe" -fL --retry 3 -o "!TARBALL!" "https://huggingface.co/buckets/ggml-org/llama-ui/resolve/%UI_VERSION%/dist.tar.gz?download=true"
+  echo [info] Downloading ggml-org/llama.cpp %UI_VERSION% Web UI from the GitHub release...
+  set "TARBALL=%TEMP%\llama-%UI_VERSION%-ui.tar.gz"
+  "%SystemRoot%\System32\curl.exe" -fL --retry 3 -o "!TARBALL!" "https://github.com/ggml-org/llama.cpp/releases/download/%UI_VERSION%/llama-%UI_VERSION%-ui.tar.gz"
   if errorlevel 1 (
     echo [error] Download failed. You can also extract a dist.tar.gz yourself and
     echo         pass its folder:  build.cmd C:\path\to\dist
     exit /b 1
   )
   if not exist "%UI_DIST%" mkdir "%UI_DIST%"
-  "%SystemRoot%\System32\tar.exe" -xzf "!TARBALL!" -C "%UI_DIST%"
+  rem The release tarball nests everything under a llama-<ver>/ folder; strip that level.
+  "%SystemRoot%\System32\tar.exe" -xzf "!TARBALL!" -C "%UI_DIST%" --strip-components=1
   if errorlevel 1 ( echo [error] Failed to extract UI assets & exit /b 1 )
   del /q "!TARBALL!" 2>nul
 )

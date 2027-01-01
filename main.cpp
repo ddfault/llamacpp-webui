@@ -798,6 +798,32 @@ static bool vllm_compat(SOCKET c, const HttpRequest & rq) {
     return false; // not stubbed -> proxy through to vLLM
 }
 
+// basalt ids look like "DeepSeek-V4.1-Flash-1214 UD-Q8_K_XL" (a space, not a colon, before
+// the quant). The webui's model-id parser only cleans the HuggingFace/llama.cpp grammar, so
+// basalt's raw id renders truncated. Convert the space before the quant into a colon in every
+// "id" value so the webui hides the quant and shows the name (+ size badge), like llama.cpp.
+static std::string basalt_rewrite_model_ids(const std::string & body) {
+    std::string out = body;
+    const std::string key = "\"id\"";
+    size_t pos = 0;
+    while ((pos = out.find(key, pos)) != std::string::npos) {
+        size_t colon = out.find(':', pos + key.size());
+        if (colon == std::string::npos) break;
+        size_t q1 = out.find('"', colon);
+        if (q1 == std::string::npos) break;
+        size_t q2 = out.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string val = out.substr(q1 + 1, q2 - q1 - 1);
+        size_t sp = val.rfind(' ');              // the quant is the last space-separated token
+        if (sp != std::string::npos && sp > 0 && sp + 1 < val.size()) {
+            std::string newval = val.substr(0, sp) + ":" + val.substr(sp + 1);
+            out.replace(q1 + 1, val.size(), newval); // space -> colon: length unchanged
+        }
+        pos = q2 + 1;
+    }
+    return out;
+}
+
 // In --basalt mode basalt already implements the llama.cpp server API (/props, /slots,
 // /tokenize, /detokenize, /health, /status, /v1/models, /v1/chat/completions,
 // /apply-template, ...), so those pass through untouched and the webui gets basalt's real
@@ -810,6 +836,17 @@ static bool basalt_compat(SOCKET c, const HttpRequest & rq) {
     size_t q = path.find('?');
     if (q != std::string::npos) path = path.substr(0, q);
     if (path.size() > 1 && path.back() == '/') path.pop_back();
+    // basalt names models "<name> <quant>" (space before the quant). The webui's id parser
+    // only cleans the HF/llama.cpp grammar (quant after ':'), so rewrite each id's separating
+    // space into a colon -> the webui hides the quant and renders name + size badge like llama.cpp.
+    if (path == "/v1/models" && rq.method == "GET") {
+        std::string body;
+        if (fetch_vllm_models(body)) {
+            send_simple(c, 200, "OK", "application/json", basalt_rewrite_model_ids(body));
+            return true;
+        }
+        return false; // couldn't fetch -> let proxy_request handle it
+    }
     // SSE endpoints with no basalt equivalent: 204 is fatal for EventSource (no reconnect loop).
     if (path == "/models/sse" || path == "/sse" || path == "/tools/tasks/events") {
         std::string h = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
@@ -923,7 +960,7 @@ int main(int argc, char ** argv) {
         else if (a == "--basalt") g_basalt = true;
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--version") {
-            printf("llama-webui-standalone (embedded UI b13465)\n");
+            printf("llama-webui-standalone (embedded UI b13810)\n");
             return 0;
         } else if (!a.empty() && a[0] != '-') {
             backend = a; // positional backend
@@ -963,7 +1000,7 @@ int main(int argc, char ** argv) {
     }
     if (listen(ls, 64) == SOCKET_ERROR) { fprintf(stderr, "listen failed\n"); return 1; }
 
-    printf("llama-webui-standalone: serving embedded UI (b13465) at http://%s:%d -> backend %s://%s:%d\n",
+    printf("llama-webui-standalone: serving embedded UI (b13810) at http://%s:%d -> backend %s://%s:%d\n",
            bindaddr.c_str(), port, g_backend.secure ? "https" : "http", g_backend.host.c_str(), g_backend.port);
     if (g_vllm) printf("vLLM compat mode: stubbing llama.cpp-native endpoints; /v1/* proxied to backend.\n");
     if (g_basalt) printf("basalt compat mode: passing basalt's llama.cpp API through; stubbing only its missing endpoints.\n");

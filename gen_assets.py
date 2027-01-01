@@ -3,7 +3,7 @@
 import os, sys
 from pathlib import Path
 
-SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(r"C:\rea\repos\llama.fix\ui-dist-b13465")
+SRC = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(r"C:\rea\repos\llama.fix\ui-dist-b13810")
 OUT = Path(__file__).resolve().parent
 
 MIME = {
